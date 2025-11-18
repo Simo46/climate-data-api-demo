@@ -1,0 +1,310 @@
+name: Climate Data API Demo CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  # Unit Tests (container singoli)
+  unit-tests:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        service: [api, ml-service]
+
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Login to Docker Hub
+      uses: docker/login-action@v3
+      with:
+        username: ${{ secrets.DOCKER_HUB_USERNAME }}
+        password: ${{ secrets.DOCKER_HUB_TOKEN }}
+    
+    - name: Build ${{ matrix.service }} image
+      run: |
+        docker build -t climate-${{ matrix.service }}:test \
+          -f services/${{ matrix.service }}/Dockerfile \
+          services/${{ matrix.service }}
+
+    - name: Run unit tests
+      run: if [ "${{ matrix.service }}" = "ml-service" ]; then docker run --rm -e DATABASE_URL=sqlite:///test.db climate-${{ matrix.service }}:test sh -c "python app/utils/train_model.py && pytest tests/ -v --cov=app --cov-report=term-missing"; else docker run --rm -e DATABASE_URL=sqlite:///test.db climate-${{ matrix.service }}:test pytest tests/ -v --cov=app --cov-report=term-missing; fi
+
+  # Integration Tests (tutti i servizi insieme)
+  integration-tests:
+    runs-on: ubuntu-latest
+    needs: unit-tests  
+
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Login to Docker Hub 
+      uses: docker/login-action@v3
+      with:
+        username: ${{ secrets.DOCKER_HUB_USERNAME }}
+        password: ${{ secrets.DOCKER_HUB_TOKEN }}
+
+    - name: Create .env
+      run: |
+        cat << EOF > .env
+        # Variabili per API service
+        DATABASE_URL=postgresql://postgres:postgres@db:5432/climate_test
+        DB_DRIVER=postgresql
+        DB_DATABASE=climate_test
+        DB_USERNAME=postgres
+        DB_PASSWORD=postgres
+        DB_HOST=db
+        DB_PORT=5432
+
+        # Variabili per ML service
+        ML_SERVICE_URL=http://ml-service:8001
+        ML_SERVICE_PORT=8001
+
+        # Variabili per Postgres
+        POSTGRES_DB=climate_test
+        POSTGRES_USER=postgres
+        POSTGRES_PASSWORD=postgres
+
+        # Application config
+        ENV=test
+        DEBUG=False
+        API_PORT=8000
+        EOF
+
+    - name: Start all services
+      run: docker compose up -d --build
+
+    - name: Run database migrations
+      run: |
+        echo "Running Alembic migrations..."
+        docker compose exec -T api alembic upgrade head
+
+    - name: Wait for services
+      run: |
+        echo "Waiting for API..."
+        timeout 60 bash -c 'until curl -f http://localhost:8000/health 2>/dev/null; do sleep 2; done'
+
+        echo "Waiting for ML Service..."
+        timeout 60 bash -c 'until curl -f http://localhost:8001/health 2>/dev/null; do sleep 2; done'
+
+    - name: Run integration tests
+      run: |
+        # 1. Crea location
+        echo "Creating location..."
+        RESPONSE=$(curl -X POST http://localhost:8000/locations/ \
+          -H "Content-Type: application/json" \
+          -d '{"name":"TestCity","latitude":45.0,"longitude":9.0}' \
+          -s -w "\nHTTP_CODE:%{http_code}")
+
+        HTTP_CODE=$(echo "$RESPONSE" | grep "HTTP_CODE:" | cut -d: -f2)
+        BODY=$(echo "$RESPONSE" | grep -v "HTTP_CODE:")
+
+        echo "HTTP Code: $HTTP_CODE"
+        echo "Response Body: $BODY"
+
+        if [ "$HTTP_CODE" != "200" ] && [ "$HTTP_CODE" != "201" ]; then
+          echo "API returned error $HTTP_CODE"
+          echo "=== API Logs ==="
+          docker compose logs api --tail=100
+          echo "=== DB Logs ==="
+          docker compose logs db --tail=50
+          exit 1
+        fi
+
+        LOCATION_ID=$(echo "$BODY" | jq -r '.id')
+        echo "Location ID: $LOCATION_ID"
+
+        if [ "$LOCATION_ID" = "null" ] || [ -z "$LOCATION_ID" ]; then
+          echo "Failed to parse location ID"
+          exit 1
+        fi
+
+        echo "Integration test passed!"
+
+    - name: Check database
+      run: |
+        docker compose exec -T db psql -U postgres -d climate_test -c \
+          "SELECT COUNT(*) FROM locations;" || exit 1
+
+    - name: Show logs on failure
+      if: failure()
+      run: |
+        echo "=== API Logs ==="
+        docker compose logs api
+        echo "=== ML Service Logs ==="
+        docker compose logs ml-service
+        echo "=== DB Logs ==="
+        docker compose logs db
+
+    - name: Cleanup
+      if: always()
+      run: docker compose down -v
+
+  # Security Scan
+  security:
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Run Trivy vulnerability scanner
+      uses: aquasecurity/trivy-action@master
+      with:
+        scan-type: 'fs'
+        scan-ref: '.'
+        format: 'table'
+        exit-code: '1'
+        severity: 'CRITICAL,HIGH'
+
+  # Build and Push to Docker Hub 
+  build-and-push:
+    runs-on: ubuntu-latest
+    needs: [unit-tests, integration-tests]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+
+    strategy:
+      matrix:
+        service: [api, ml-service]
+
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Set up Docker Buildx
+      uses: docker/setup-buildx-action@v3
+
+    - name: Login to Docker Hub
+      uses: docker/login-action@v3
+      with:
+        username: ${{ secrets.DOCKER_HUB_USERNAME }}
+        password: ${{ secrets.DOCKER_HUB_TOKEN }}
+
+    - name: Extract metadata
+      id: meta
+      run: |
+        echo "sha_short=$(git rev-parse --short HEAD)" >> $GITHUB_OUTPUT
+        echo "date=$(date +%Y%m%d)" >> $GITHUB_OUTPUT
+
+    - name: Set image name
+      id: image
+      run: |
+        if [ "${{ matrix.service }}" = "api" ]; then
+          echo "name=simonedev1/climate-data-api-demo-api" >> $GITHUB_OUTPUT
+        else
+          echo "name=simonedev1/climate-data-api-demo-ml-service" >> $GITHUB_OUTPUT
+        fi
+
+    - name: Build and push ${{ matrix.service }}
+      uses: docker/build-push-action@v5
+      with:
+        context: ./services/${{ matrix.service }}
+        file: ./services/${{ matrix.service }}/Dockerfile
+        push: true
+        tags: |
+          ${{ steps.image.outputs.name }}:latest
+          ${{ steps.image.outputs.name }}:${{ steps.meta.outputs.sha_short }}
+          ${{ steps.image.outputs.name }}:${{ steps.meta.outputs.date }}
+        cache-from: type=registry,ref=${{ steps.image.outputs.name }}:buildcache
+        cache-to: type=registry,ref=${{ steps.image.outputs.name }}:buildcache,mode=max
+
+  # Deploy to AWS EC2
+  deploy:
+    runs-on: ubuntu-latest
+    needs: build-and-push
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    environment:
+      name: production
+
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Configure SSH
+      env:
+        EC2_SSH_KEY: ${{ secrets.EC2_SSH_KEY }}
+      run: |
+        mkdir -p ~/.ssh
+        echo "$EC2_SSH_KEY" > ~/.ssh/climate-data-api-demo-key
+        chmod 600 ~/.ssh/climate-data-api-demo-key
+
+    - name: Get EC2 IPs from Terraform
+      run: |
+        # Assumiamo che le istanze siano già attive
+        echo "API_IP=${{ secrets.EC2_API_IP }}" >> $GITHUB_ENV
+        echo "ML_IP=${{ secrets.EC2_ML_IP }}" >> $GITHUB_ENV
+
+    - name: Deploy API service
+      run: |
+        ssh -i ~/.ssh/climate-data-api-demo-key -o StrictHostKeyChecking=no ec2-user@${{ env.API_IP }} << 'EOF'
+          # Pull latest image
+          docker pull simonedev1/climate-data-api-demo-api:latest
+
+          # Remove old container
+          docker rm -f api 2>/dev/null || true
+
+          # Run new container
+          docker run -d \
+            --name api \
+            --network climate-network \
+            -e ENV=production \
+            -e DEBUG=False \
+            -e DB_DRIVER=postgresql \
+            -e DB_HOST=postgres \
+            -e DB_DATABASE=climate_data_api_demo \
+            -e DB_USERNAME=${{ secrets.DB_USERNAME }} \
+            -e DB_PASSWORD=${{ secrets.DB_PASSWORD }} \
+            -e DB_PORT=5432 \
+            -e ML_SERVICE_URL=http://${{ env.ML_IP }}:8001 \
+            -p 8000:8000 \
+            simonedev1/climate-data-api-demo-api:latest
+
+          # Wait for API to start
+          sleep 10
+
+          # Run migrations
+          docker exec api alembic upgrade head
+        EOF
+
+    - name: Deploy ML service
+      env:
+        DOCKER_HUB_PASSWORD: ${{ secrets.DOCKER_HUB_TOKEN }}
+      run: |
+        ssh -i ~/.ssh/climate-data-api-demo-key -o StrictHostKeyChecking=no ec2-user@${{ env.ML_IP }} << EOF
+          # Login to Docker Hub (for private image)
+          echo "$DOCKER_HUB_PASSWORD" | docker login -u simonedev1 --password-stdin
+
+          # Pull latest image
+          docker pull simonedev1/climate-data-api-demo-ml-service:latest
+
+          # Remove old container
+          docker rm -f ml 2>/dev/null || true
+
+          # Run new container
+          docker run -d \
+            --name ml \
+            -e APP_PORT=8001 \
+            -p 8001:8001 \
+            simonedev1/climate-data-api-demo-ml-service:latest
+
+          # Wait for ML to start
+          sleep 10
+
+          # Train model
+          docker exec ml python app/utils/train_model.py
+        EOF
+
+    - name: Verify deployment
+      run: |
+        echo "Testing API health..."
+        curl -f http://${{ env.API_IP }}:8000/health || exit 1
+
+        echo "Testing ML health..."
+        curl -f http://${{ env.ML_IP }}:8001/health || exit 1
+
+        echo "Deployment successful!"
+
+    - name: Show deployment info
+      run: |
+        echo "Deployment completed!"
+        echo "API: http://${{ env.API_IP }}:8000/docs"
+        echo "ML: http://${{ env.ML_IP }}:8001/docs"

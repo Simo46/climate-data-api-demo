@@ -1,0 +1,20 @@
+location_id,measurement_type,value,unit,timestamp
+1,temperature,22.5,celsius,2024-01-01 10:00:00
+1,humidity,65.0,percent,2024-01-01 10:00:00
+1,co2,410.0,ppm,2024-01-01 10:00:00
+2,temperature,24.1,celsius,2024-01-01 10:00:00
+2,humidity,58.0,percent,2024-01-01 10:00:00
+2,co2,405.0,ppm,2024-01-01 10:00:00
+3,temperature,26.3,celsius,2024-01-01 10:00:00
+3,humidity,72.0,percent,2024-01-01 10:00:00
+3,co2,420.0,ppm,2024-01-01 10:00:00
+1,temperature,23.1,celsius,2024-01-01 11:00:00
+1,humidity,63.0,percent,2024-01-01 11:00:00
+2,temperature,24.8,celsius,2024-01-01 11:00:00
+2,humidity,60.0,percent,2024-01-01 11:00:00
+4,temperature,21.2,celsius,2024-01-01 10:00:00
+4,humidity,55.0,percent,2024-01-01 10:00:00
+4,co2,400.0,ppm,2024-01-01 10:00:00
+5,temperature,25.5,celsius,2024-01-01 10:00:00
+5,humidity,68.0,percent,2024-01-01 10:00:00
+5,co2,415.0,ppm,2024-01-01 10:00:00
